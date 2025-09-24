@@ -1,0 +1,334 @@
+from datetime import datetime, timedelta, timezone
+from typing import Optional, List
+
+from fastapi import FastAPI, HTTPException, Depends, status, Query
+from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+from pydantic import BaseModel
+from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, create_engine, func, or_
+from sqlalchemy.orm import relationship, sessionmaker, declarative_base, Session
+
+app = FastAPI()
+
+def log(message: str):
+    print(f"[{datetime.now(timezone.utc).isoformat()}] {message}")
+
+# Config & DB setup
+SECRET_KEY = "supersecretkey"
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 30
+
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/user/login")
+
+Base = declarative_base()
+engine = create_engine("sqlite:///./shop.db", connect_args={"check_same_thread": False})
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+# Utility Functions
+def get_password_hash(password: str):
+    hashed = pwd_context.hash(password)
+    log("Password hashed successfully")
+    return hashed
+
+def verify_password(plain_password: str, hashed_password: str):
+    result = pwd_context.verify(plain_password, hashed_password)
+    log(f"Password verification result: {result}")
+    return result
+
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
+    to_encode = data.copy()
+    expire = datetime.now(timezone.utc) + (expires_delta or timedelta(minutes=15))
+    to_encode.update({"exp": expire})
+    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    log(f"Access token created for {data.get('sub')} with role {data.get('role')}")
+    return encoded_jwt
+
+def get_user_by_username(db: Session, username: str):
+    user = db.query(User).filter(User.username == username).first()
+    log(f"User lookup for '{username}': {'found' if user else 'not found'}")
+    return user
+
+# DB Models
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True, index=True)
+    username = Column(String, unique=True, index=True)
+    hashed_password = Column(String)
+    role = Column(String)  # "user" or "admin"
+    orders = relationship("Order", back_populates="user")
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+class Item(Base):
+    __tablename__ = "items"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String)
+    description = Column(String)
+    category = Column(String)
+    quantity = Column(Integer)
+    price = Column(Float)
+    date_created = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    date_restocked = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+class Order(Base):
+    __tablename__ = "orders"
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"))
+    total_amount = Column(Float)
+    user = relationship("User", back_populates="orders")
+    items = relationship("OrderItem", back_populates="order")
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+class OrderItem(Base):
+    __tablename__ = "order_items"
+    id = Column(Integer, primary_key=True, index=True)
+    order_id = Column(Integer, ForeignKey("orders.id"))
+    item_id = Column(Integer, ForeignKey("items.id"))
+    quantity = Column(Integer)
+    unit_price = Column(Float)
+    order = relationship("Order", back_populates="items")
+
+Base.metadata.create_all(bind=engine)
+
+# Pydantic Schemas
+class UserCreate(BaseModel):
+    username: str
+    password: str
+
+class UserOut(BaseModel):
+    id: int
+    username: str
+    role: str
+    class Config:
+        from_attributes = True
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str
+
+class ItemCreate(BaseModel):
+    name: str
+    description: str
+    category: str
+    quantity: int
+    price: float
+
+class ItemOut(BaseModel):
+    id: int
+    name: str
+    description: str
+    category: str
+    quantity: int
+    price: float
+    date_created: datetime
+    date_restocked: datetime
+    class Config:
+        from_attributes = True
+
+class OrderItemCreate(BaseModel):
+    item_id: int
+    quantity: int
+
+class OrderCreate(BaseModel):
+    items: List[OrderItemCreate]
+
+class OrderItemOut(BaseModel):
+    item_id: int
+    quantity: int
+    unit_price: float
+    class Config:
+        from_attributes = True
+
+class OrderOut(BaseModel):
+    id: int
+    user_id: int
+    total_amount: float
+    created_at: datetime
+    items: List[OrderItemOut]
+    class Config:
+        from_attributes = True
+
+# Dependency Helpers
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+# Auth Dependencies
+def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)):
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        username, role = payload.get("sub"), payload.get("role")
+        if username is None or role is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
+    except JWTError:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
+    user = get_user_by_username(db, username)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
+    log(f"Authenticated user: {user.username} ({user.role})")
+    return user
+
+def require_admin(user: User = Depends(get_current_user)):
+    if user.role != "admin":
+        raise HTTPException(status_code=403, detail="Admin privileges required")
+    log(f"Admin access granted for {user.username}")
+    return user
+
+# Auth Routes
+@app.post("/auth/user/signup", response_model=UserOut)
+def user_signup(user_in: UserCreate, db: Session = Depends(get_db)):
+    existing = get_user_by_username(db, user_in.username)
+    if existing:
+        raise HTTPException(status_code=400, detail="Username already registered")
+    user = User(username=user_in.username, hashed_password=get_password_hash(user_in.password), role="user")
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    log(f"User signed up: {user.username} (id={user.id})")
+    return user
+
+@app.post("/auth/user/login", response_model=Token)
+def user_login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    user = get_user_by_username(db, form_data.username)
+    if not user or not verify_password(form_data.password, user.hashed_password):
+        raise HTTPException(status_code=400, detail="Incorrect username or password")
+    access_token = create_access_token({"sub": user.username, "role": user.role}, timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
+    log(f"User logged in: {user.username}")
+    return {"access_token": access_token, "token_type": "bearer"}
+
+@app.post("/auth/admin/login", response_model=Token)
+def admin_login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    user = get_user_by_username(db, form_data.username)
+    if not user or user.role != "admin" or not verify_password(form_data.password, user.hashed_password):
+        raise HTTPException(status_code=400, detail="Incorrect admin credentials")
+    access_token = create_access_token({"sub": user.username, "role": user.role}, timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
+    log(f"Admin logged in: {user.username}")
+    return {"access_token": access_token, "token_type": "bearer"}
+
+# Inventory Routes
+@app.get("/inventory/list", response_model=List[ItemOut])
+def inventory_list(db: Session = Depends(get_db), admin: User = Depends(require_admin)):
+    items = db.query(Item).all()
+    log(f"Inventory listed ({len(items)} items)")
+    return items
+
+@app.post("/inventory/new", response_model=ItemOut)
+def inventory_new(item_in: ItemCreate, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
+    item = Item(**item_in.dict(), date_restocked=datetime.now(timezone.utc))
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    log(f"Item created: {item.name} (id={item.id})")
+    return item
+
+@app.put("/inventory/update/{item_id}", response_model=ItemOut)
+def inventory_update(item_id: int, item_in: ItemCreate, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
+    item = db.query(Item).filter(Item.id == item_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Item not found")
+    for k, v in item_in.dict().items():
+        setattr(item, k, v)
+    item.date_restocked = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(item)
+    log(f"Item updated: {item.name} (id={item.id})")
+    return item
+
+@app.put("/inventory/restock/{item_id}", response_model=ItemOut)
+def inventory_restock(item_id: int, quantity: int, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
+    item = db.query(Item).filter(Item.id == item_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Item not found")
+    item.quantity += quantity
+    item.date_restocked = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(item)
+    log(f"Item restocked: {item.name} (id={item.id}), new qty={item.quantity}")
+    return item
+
+@app.get("/inventory/orders", response_model=List[OrderOut])
+def inventory_orders(db: Session = Depends(get_db), admin: User = Depends(require_admin)):
+    orders = db.query(Order).all()
+    log(f"Orders viewed by admin ({len(orders)} total)")
+    return orders
+
+@app.get("/inventory/revenue")
+def inventory_revenue(db: Session = Depends(get_db), admin: User = Depends(require_admin)):
+    revenue = db.query(func.sum(Order.total_amount)).scalar() or 0.0
+    log(f"Revenue checked: {revenue}")
+    return {"total_revenue": revenue}
+
+# Shop Routes
+@app.get("/shop/list", response_model=List[ItemOut])
+def shop_list(
+    db: Session = Depends(get_db),
+    category: Optional[str] = None,
+    price: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: int = 10,
+    offset: int = 0,
+):
+    query = db.query(Item)
+    if category:
+        query = query.filter(Item.category == category)
+    if price:
+        try:
+            min_price, max_price = map(float, price.split("-"))
+            query = query.filter(Item.price >= min_price, Item.price <= max_price)
+        except:
+            pass
+    if search:
+        query = query.filter(or_(Item.name.contains(search), Item.description.contains(search)))
+    items = query.offset(offset).limit(limit).all()
+    log(f"Shop items listed ({len(items)} results)")
+    return items
+
+# Orders Routes
+@app.post("/orders/new", response_model=OrderOut)
+def orders_new(order_in: OrderCreate, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    total = 0.0
+    order = Order(user_id=current_user.id, total_amount=0.0)
+    db.add(order)
+    db.flush()
+    try:
+        for oi in order_in.items:
+            item = db.query(Item).filter(Item.id == oi.item_id).first()
+            if not item:
+                db.rollback()
+                raise HTTPException(status_code=404, detail=f"Item {oi.item_id} not found")
+            if item.quantity < oi.quantity:
+                db.rollback()
+                raise HTTPException(status_code=400, detail=f"Insufficient stock for item {item.id}")
+            item.quantity -= oi.quantity
+            total += item.price * oi.quantity
+            db.add(OrderItem(order_id=order.id, item_id=item.id, quantity=oi.quantity, unit_price=item.price))
+        order.total_amount = total
+        db.commit()
+        db.refresh(order)
+    except Exception:
+        db.rollback()
+        raise
+    log(f"Order placed: id={order.id}, user={current_user.username}, total={order.total_amount}")
+    return order
+
+@app.get("/orders/past", response_model=List[OrderOut])
+def orders_past(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    orders = db.query(Order).filter(Order.user_id == current_user.id).all()
+    log(f"Past orders retrieved for {current_user.username} ({len(orders)} orders)")
+    return orders
+
+# Seed Admin
+def seed_admin():
+    db = SessionLocal()
+    if not get_user_by_username(db, "shopkeeper"):
+        admin = User(username="shopkeeper", hashed_password=get_password_hash("shopkeeperpass"), role="admin")
+        db.add(admin)
+        db.commit()
+        log("Default admin seeded: shopkeeper / shopkeeperpass")
+    db.close()
+
+seed_admin()
